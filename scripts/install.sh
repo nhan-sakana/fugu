@@ -564,26 +564,26 @@ install_bundle_file() {
 }
 
 install_fugu_launcher() {
-  local bundle="$1" src dest
-  src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/codex-fugu"
-  dest="$CODEX_INSTALL_DIR/codex-fugu"
-  [ -f "$src" ] || { log_warn "Launcher source ${src} not found; skipping codex-fugu install."; return 0; }
+  local bundle="$1" name="${2:-codex-fugu}" src dest
+  src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${name}"
+  dest="$CODEX_INSTALL_DIR/${name}"
+  [ -f "$src" ] || { log_warn "Launcher source ${src} not found; skipping ${name} install."; return 0; }
   if [ "${DRY_RUN:-0}" = "1" ]; then log_info "[dry-run] would install launcher to ${dest}"; return 0; fi
   mkdir -p "$CODEX_INSTALL_DIR"
   local tmp
-  if tmp="$(mktemp "$CODEX_INSTALL_DIR/.codex-fugu.XXXXXX" 2>/dev/null)"; then
+  if tmp="$(mktemp "$CODEX_INSTALL_DIR/.${name}.XXXXXX" 2>/dev/null)"; then
     if cat "$src" > "$tmp" && chmod 755 "$tmp" 2>/dev/null && mv -f "$tmp" "$dest"; then
       :
     else
       rm -f "$tmp" 2>/dev/null || true
-      log_warn "Could not install launcher atomically to ${dest}; skipping codex-fugu install."; return 0
+      log_warn "Could not install launcher atomically to ${dest}; skipping ${name} install."; return 0
     fi
   else
-    log_warn "Could not create a temp file in ${CODEX_INSTALL_DIR}; skipping codex-fugu install."; return 0
+    log_warn "Could not create a temp file in ${CODEX_INSTALL_DIR}; skipping ${name} install."; return 0
   fi
   record_installed_path "$bundle" "$dest"
-  log_ok "Installed codex-fugu launcher to ${dest}."
-  command -v codex-fugu >/dev/null 2>&1 || log_warn "codex-fugu installed to ${CODEX_INSTALL_DIR}, but it is not on your PATH."
+  log_ok "Installed ${name} launcher to ${dest}."
+  command -v "$name" >/dev/null 2>&1 || log_warn "${name} installed to ${CODEX_INSTALL_DIR}, but it is not on your PATH."
 }
 
 _block_conflicts() {
@@ -1105,8 +1105,10 @@ run_next_stage() {
         install_config_bundle
         record_fugu_state     "$BUNDLE_ID" "${BUNDLE_CODEX_VERSION:-$pinned}"
         install_fugu_launcher "$BUNDLE_ID"
+        install_fugu_launcher "$BUNDLE_ID" cc-fugu
       elif [ -f "$(_state_path)" ]; then
         install_fugu_launcher "$BUNDLE_ID"
+        install_fugu_launcher "$BUNDLE_ID" cc-fugu
         advance_fugu_install_ref
       fi
       ;;

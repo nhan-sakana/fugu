@@ -20,6 +20,12 @@ Then launch it with:
 codex-fugu
 ```
 
+The installer also sets up `cc-fugu`, which launches [Claude Code](https://claude.com/claude-code) against Fugu (requires Claude Code to be installed):
+
+```bash
+cc-fugu
+```
+
 See the [command reference](docs/commands_details.md) for additional flags and options. The one-line install supports Ubuntu and macOS. On Windows, or if the install does not complete, follow the guide [here](https://console.sakana.ai/get-started#manually-setting-up-codex).
 
 <br clear="all">
