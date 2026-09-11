@@ -1,12 +1,112 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+UPDATE_COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.fugu-update-common.sh"
+if [ -r "$UPDATE_COMMON" ]; then . "$UPDATE_COMMON"; fi
+
 KEY_REGEX='^fish_[0-9a-f]{64}$'
 ENV_FILE="${CLAUDE_FUGU_ENV_FILE:-$HOME/.claude/.fugu-env}"
 CODEX_ENV_FILE="${FUGU_ENV_FILE:-${CODEX_HOME:-$HOME/.codex}/.env}"
 
-REFRESH=0
-[ "${1:-}" = "--refresh-settings" ] && { REFRESH=1; shift; }
+REFRESH=0; SYNC=0; CHECK=0; NO_UPDATE=0; STATUS=0; RECHECK=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --refresh-settings) REFRESH=1 ;;
+    --sync-settings) SYNC=1 ;;
+    --check) CHECK=1 ;;
+    --no-update) NO_UPDATE=1 ;;
+    --status) STATUS=1 ;;
+    --recheck) RECHECK=1 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+  shift
+done
+STATE_DIR="${CLAUDE_FUGU_STATE_DIR:-$(dirname "$ENV_FILE")/.fugu}"
+STATE_FILE="$STATE_DIR/state"
+state_get() { [ ! -f "$STATE_FILE" ] || sed -n "s/^$1=//p" "$STATE_FILE" | tail -n1; }
+update_info() { printf 'claude-fugu: %s\n' "$*" >&2; }
+if [ "$STATUS" = 1 ]; then
+  if [ -f "$STATE_FILE" ]; then cat "$STATE_FILE"; else update_info 'no update receipt; re-run the installer.'; fi
+  exit 0
+fi
+if [ "$RECHECK" = 1 ]; then
+  rm -f "$STATE_DIR/last_check" "$STATE_DIR/skipped_ref"
+  update_info 'cleared update throttle and skipped release; the next launch will check again.'
+  exit 0
+fi
+
+check_update() (
+  local_repo="$(state_get repo_dir)"
+  branch="$(state_get branch)"
+  installed_ref="$(state_get install_ref)"
+  [ -n "$local_repo" ] && [ -n "$branch" ] && [ -n "$installed_ref" ] || exit 0
+  git -C "$local_repo" rev-parse --git-dir >/dev/null 2>&1 || exit 0
+  command -v fugu_check_due >/dev/null 2>&1 || exit 0
+  fugu_check_due "$STATE_DIR/last_check" "${CLAUDE_FUGU_CHECK_INTERVAL:-3600}" "$CHECK" || exit 0
+  now="$(date +%s)"
+  mkdir -p "$STATE_DIR" || exit 1
+  chmod 700 "$STATE_DIR" || exit 1
+  mkdir "$STATE_DIR/.update-lock" 2>/dev/null || exit 0
+  stage=''; fetch_pid=''; timer_pid=''
+  cleanup_update() {
+    [ -z "$timer_pid" ] || kill "$timer_pid" 2>/dev/null || true
+    [ -z "$fetch_pid" ] || kill "$fetch_pid" 2>/dev/null || true
+    [ -z "$stage" ] || rm -rf "$stage"
+    rmdir "$STATE_DIR/.update-lock" 2>/dev/null || true
+  }
+  trap cleanup_update EXIT
+  trap 'exit 1' HUP INT TERM
+  (umask 077; printf '%s\n' "$now" > "$STATE_DIR/last_check")
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=8' \
+    git -C "$local_repo" fetch --quiet origin "refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null &
+  fetch_pid=$!
+  (sleep 20; kill "$fetch_pid" 2>/dev/null) >/dev/null 2>&1 &
+  timer_pid=$!
+  if ! wait "$fetch_pid"; then
+    update_info 'update check failed or timed out; continuing with the installed version.'
+    exit 0
+  fi
+  kill "$timer_pid" 2>/dev/null || true
+  wait "$timer_pid" 2>/dev/null || true
+  timer_pid=''; fetch_pid=''
+  remote_ref="$(git -C "$local_repo" rev-parse "refs/remotes/origin/$branch")" || exit 1
+  git -C "$local_repo" cat-file -e "$installed_ref^{commit}" 2>/dev/null || exit 0
+  if git -C "$local_repo" diff --quiet "$installed_ref" "$remote_ref" -- scripts/claude-fugu scripts/install-claude.sh scripts/.fugu-update-common.sh; then exit 0; fi
+  if [ -f "$STATE_DIR/skipped_ref" ] && [ "$(cat "$STATE_DIR/skipped_ref")" = "$remote_ref" ]; then exit 0; fi
+  update_info "A Fugu update is available (${remote_ref:0:12})."
+  SAFE_IDX=2; REPLY_IDX=2
+  fugu_ask_choice "Update now?" "Update" "Not now" "Skip this release"
+  case "$REPLY_IDX" in
+    1) ;;
+    3) (umask 077; printf '%s\n' "$remote_ref" > "$STATE_DIR/skipped_ref"); exit 0 ;;
+    *) exit 0 ;;
+  esac
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/claude-fugu-update.XXXXXX")" || exit 1
+  git -C "$local_repo" archive "$remote_ref" scripts/claude-fugu scripts/install-claude.sh scripts/.fugu-update-common.sh | tar -x -C "$stage" || exit 1
+  for script in claude-fugu install-claude.sh .fugu-update-common.sh; do
+    bash -n "$stage/scripts/$script" || exit 1
+  done
+  self_dir="$(cd "$(dirname "$0")" && pwd)" || exit 1
+  if CLAUDE_FUGU_INSTALL_DIR="$self_dir" CLAUDE_FUGU_ENV_FILE="$ENV_FILE" \
+    CLAUDE_FUGU_STATE_DIR="$STATE_DIR" CLAUDE_FUGU_UPDATE_REPO_DIR="$local_repo" \
+    CLAUDE_FUGU_UPDATE_REF="$remote_ref" FUGU_BRANCH="$branch" \
+    bash "$stage/scripts/install-claude.sh" --yes; then
+    update_info 'Fugu launcher and model settings updated.'
+    exit 10
+  fi
+  update_info 'update could not be installed; continuing with the installed version.'
+  exit 0
+)
+
+if [ "$REFRESH" = 0 ] && [ "$SYNC" = 0 ] && [ "$NO_UPDATE" = 0 ] && [ "${CLAUDE_FUGU_NO_UPDATE:-0}" != 1 ]; then
+  if [ "${CLAUDE_FUGU_ASSUME_TTY:-0}" = 1 ] || { [ -t 0 ] && [ -t 1 ]; }; then
+    update_rc=0
+    check_update || update_rc=$?
+    if [ "$update_rc" = 10 ]; then exec bash "$0" --no-update -- "$@"; fi
+    if [ "$update_rc" != 0 ]; then update_info 'update check could not complete; continuing.'; fi
+  fi
+fi
 
 for f in "$ENV_FILE" "$CODEX_ENV_FILE"; do
   [ -n "${SAKANA_API_KEY:-}" ] && break
@@ -31,7 +131,7 @@ if ! printf '%s' "$SAKANA_API_KEY" | grep -qE "$KEY_REGEX"; then
   exit 1
 fi
 
-[ "$REFRESH" = 1 ] || command -v claude >/dev/null 2>&1 || { printf 'claude not found on PATH; install Claude Code first: https://claude.com/claude-code\n' >&2; exit 127; }
+[ "$REFRESH" = 1 ] || [ "$SYNC" = 1 ] || command -v claude >/dev/null 2>&1 || { printf 'claude not found on PATH; install Claude Code first: https://claude.com/claude-code\n' >&2; exit 127; }
 
 MAX_MODEL='fugu-max[1m]'
 MAX_NAME='Fugu Max'
@@ -123,12 +223,131 @@ sync_setting() {
   settings_commit
 }
 
+sync_settings() {
+  local defaults="${FUGU_SETTINGS_FILE}.defaults.json" generated
+  generated="$(mktemp "${FUGU_SETTINGS_FILE}.generated.XXXXXX")" || return 1
+  render_settings > "$generated" || { rm -f "$generated"; return 1; }
+  if [ ! -f "$FUGU_SETTINGS_FILE" ]; then
+    cp "$generated" "$FUGU_SETTINGS_FILE" && chmod 600 "$FUGU_SETTINGS_FILE" \
+      && mv -f "$generated" "$defaults"
+    return $?
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    rm -f "$generated"
+    printf 'claude-fugu: python3 is required to merge model updates with existing settings. Install Python 3 and retry.\n' >&2
+    return 1
+  fi
+  if python3 - "$FUGU_SETTINGS_FILE" "$defaults" "$generated" <<'PY'
+import copy
+import json
+import os
+import sys
+import tempfile
+
+path, baseline_path, generated_path = sys.argv[1:]
+
+def read_object(filename):
+    with open(filename) as f:
+        value = json.load(f)
+    if not isinstance(value, dict):
+        raise ValueError("settings must be a JSON object")
+    return value
+
+def write_private(filename, value):
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(filename) + ".tmp.",
+                               dir=os.path.dirname(filename) or ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, filename)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+try:
+    current = read_object(path)
+    new = read_object(generated_path)
+    old = read_object(baseline_path) if os.path.exists(baseline_path) else {}
+    missing = object()
+
+    def merge(user, previous, incoming):
+        if isinstance(user, dict) and isinstance(incoming, dict):
+            previous = previous if isinstance(previous, dict) else {}
+            result = copy.deepcopy(user)
+            for key, value in incoming.items():
+                result[key] = merge(user.get(key, missing), previous.get(key, missing), value)
+            for key, value in previous.items():
+                if key not in incoming and result.get(key, missing) == value:
+                    result.pop(key, None)
+            return result
+        if user is missing or user == previous:
+            return copy.deepcopy(incoming)
+        return copy.deepcopy(user)
+
+    result = merge(current, old, new)
+    # The published Fugu rows are managed. Keep additional user rows alongside the new list.
+    picker = current.get("modelPicker", {})
+    if not isinstance(picker, dict) or not isinstance(picker.get("options", []), list):
+        raise ValueError("modelPicker must be an object with an options array")
+    old_rows = old.get("modelPicker", {}).get("options", [])
+    new_rows = new["modelPicker"]["options"]
+    managed = {row["model"] for row in old_rows + new_rows}
+    extra = [row for row in picker.get("options", [])
+             if isinstance(row, dict) and row.get("model") not in managed]
+    result["modelPicker"] = dict(picker, **new["modelPicker"])
+    result["modelPicker"]["options"] = new_rows + extra
+    # First adoption has no baseline: update provider model mappings, retaining other env entries.
+    if not old:
+        env = result.get("env", {})
+        if not isinstance(env, dict):
+            raise ValueError("env must be an object")
+        result["env"] = dict(env)
+        for key, value in new["env"].items():
+            if key.startswith(("ANTHROPIC_DEFAULT_", "ANTHROPIC_CUSTOM_MODEL_OPTION")) or key not in env:
+                result["env"][key] = value
+    result["env"]["ANTHROPIC_AUTH_TOKEN"] = new["env"]["ANTHROPIC_AUTH_TOKEN"]
+    if result != current:
+        fd, backup = tempfile.mkstemp(prefix=os.path.basename(path) + ".bak.",
+                                      dir=os.path.dirname(path) or ".")
+        with os.fdopen(fd, "wb") as out, open(path, "rb") as original:
+            out.write(original.read())
+        write_private(path, result)
+        print("claude-fugu: updated model settings; backup: " + backup, file=sys.stderr)
+    write_private(baseline_path, new)
+except (OSError, ValueError, TypeError, KeyError) as error:
+    print("claude-fugu: could not merge settings (" + type(error).__name__ +
+          "); existing customizations were not reset.", file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    rm -f "$generated"
+  else
+    rm -f "$generated"
+    return 1
+  fi
+}
+
+if [ "$SYNC" = 1 ]; then
+  sync_settings
+  exit $?
+fi
+
+record_defaults() {
+  local tmp
+  tmp="$(mktemp "${FUGU_SETTINGS_FILE}.defaults.XXXXXX")" || return 1
+  if render_settings > "$tmp" && mv -f "$tmp" "${FUGU_SETTINGS_FILE}.defaults.json"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 if [ "$REFRESH" = 1 ]; then
   settings_tmp
   render_settings > "$FUGU_SETTINGS_TMP"
   if [ -f "$FUGU_SETTINGS_FILE" ]; then
     if cmp -s "$FUGU_SETTINGS_TMP" "$FUGU_SETTINGS_FILE"; then
       rm -f "$FUGU_SETTINGS_TMP"; trap - EXIT HUP INT TERM
+      record_defaults
       printf 'claude-fugu: %s is up to date.\n' "$FUGU_SETTINGS_FILE" >&2
       exit 0
     fi
@@ -137,6 +356,7 @@ if [ "$REFRESH" = 1 ]; then
     printf 'claude-fugu: %s exists and differs from the launcher defaults; backed up to %s before overwrite.\n' "$FUGU_SETTINGS_FILE" "$FUGU_SETTINGS_BAK" >&2
   fi
   settings_commit
+  record_defaults
   printf 'claude-fugu: wrote %s (0600).\n' "$FUGU_SETTINGS_FILE" >&2
   exit 0
 fi
@@ -149,6 +369,7 @@ else
   settings_tmp
   render_settings > "$FUGU_SETTINGS_TMP"
   settings_commit
+  record_defaults
   printf 'claude-fugu: wrote %s (0600). Edit it to customize; claude-fugu --refresh-settings resets it.\n' "$FUGU_SETTINGS_FILE" >&2
 fi
 

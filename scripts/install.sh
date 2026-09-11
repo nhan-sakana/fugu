@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+UPDATE_COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.fugu-update-common.sh"
+if [ -r "$UPDATE_COMMON" ]; then . "$UPDATE_COMMON"; fi
+
 readonly OFFICIAL_INSTALL_URL="https://chatgpt.com/codex/install.sh"
 readonly RELEASE_INSTALL_BASE="https://github.com/openai/codex/releases/download"
 readonly GH_LATEST_API="https://api.github.com/repos/openai/codex/releases/latest"
@@ -607,6 +610,9 @@ install_fugu_launcher() {
   [ -f "$src" ] || { log_warn "Launcher source ${src} not found; skipping codex-fugu install."; return 0; }
   if [ "${DRY_RUN:-0}" = "1" ]; then log_info "[dry-run] would install launcher to ${dest}"; return 0; fi
   mkdir -p "$CODEX_INSTALL_DIR"
+  if command -v fugu_install_update_helpers >/dev/null 2>&1; then
+    fugu_install_update_helpers "$UPDATE_COMMON" "$CODEX_INSTALL_DIR" || { log_warn "Could not install update helpers; skipping launcher update."; return 0; }
+  fi
   local tmp
   if tmp="$(mktemp "$CODEX_INSTALL_DIR/.codex-fugu.XXXXXX" 2>/dev/null)"; then
     if cat "$src" > "$tmp" && chmod 755 "$tmp" 2>/dev/null && mv -f "$tmp" "$dest"; then

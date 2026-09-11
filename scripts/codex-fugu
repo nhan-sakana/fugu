@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+UPDATE_COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.fugu-update-common.sh"
+if [ -r "$UPDATE_COMMON" ]; then . "$UPDATE_COMMON"; fi
+
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 CODEX_INSTALL_DIR="${CODEX_INSTALL_DIR:-$HOME/.local/bin}"
 export CODEX_HOME CODEX_INSTALL_DIR
@@ -44,11 +47,8 @@ notice_dismiss() {
 }
 
 throttle_elapsed() {
-  [ "$DO_CHECK" = 1 ] && return 0
-  [ -f "$LASTCHECK_FILE" ] || return 0
-  local last now; last="$(cat "$LASTCHECK_FILE" 2>/dev/null || echo 0)"; now="$(date +%s 2>/dev/null || echo 0)"
-  case "$last" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$(( now - last ))" -ge "$THROTTLE_SECS" ]
+  command -v fugu_check_due >/dev/null 2>&1 || return 1
+  fugu_check_due "$LASTCHECK_FILE" "$THROTTLE_SECS" "$DO_CHECK"
 }
 mark_checked() {
   mkdir -p "$STATE_DIR" 2>/dev/null; chmod 700 "$STATE_DIR" 2>/dev/null || true
@@ -96,16 +96,7 @@ exec_codex() {
 SAFE_IDX=1
 REPLY_IDX=1
 ask_choice() {
-  local prompt="$1"; shift
-  local -a opts=("$@"); local i r
-  printf '%s\n' "$prompt" >&2
-  for i in "${!opts[@]}"; do printf '  %d) %s\n' "$((i + 1))" "${opts[$i]}" >&2; done
-  printf 'Choose [1-%d] (default %d): ' "${#opts[@]}" "$SAFE_IDX" >&2
-  if IFS= read -r r; then :; else r=""; fi
-  case "$r" in
-    ''|*[!0-9]*) REPLY_IDX="$SAFE_IDX" ;;
-    *) if [ "$r" -ge 1 ] && [ "$r" -le "${#opts[@]}" ]; then REPLY_IDX="$r"; else REPLY_IDX="$SAFE_IDX"; fi ;;
-  esac
+  if command -v fugu_ask_choice >/dev/null 2>&1; then fugu_ask_choice "$@"; else REPLY_IDX="$SAFE_IDX"; fi
 }
 confirm_yn() {
   local p="$1" r
@@ -143,7 +134,7 @@ remote_check() {
   git -C "$REPO_DIR" rev-parse --verify --quiet "origin/$BRANCH" >/dev/null 2>&1 || return 1
   REMOTE_REF="$(git -C "$REPO_DIR" rev-parse --short "origin/$BRANCH" 2>/dev/null || true)"
   base="$(st_get install_ref)"; case "$base" in ''|unknown) base="HEAD" ;; esac
-  if git -C "$REPO_DIR" diff --quiet "$base" "origin/$BRANCH" -- scripts/install.sh scripts/codex-fugu configs/ 2>/dev/null; then
+  if git -C "$REPO_DIR" diff --quiet "$base" "origin/$BRANCH" -- scripts/install.sh scripts/codex-fugu scripts/.fugu-update-common.sh configs/ 2>/dev/null; then
     return 1
   fi
   REMOTE_TARGET="$(read_remote_target)"

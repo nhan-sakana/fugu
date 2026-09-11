@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+UPDATE_COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.fugu-update-common.sh"
+if [ -r "$UPDATE_COMMON" ]; then . "$UPDATE_COMMON"; fi
+
 KEY_REGEX='^fish_[0-9a-f]{64}$'
 SUPPORT_URL='https://console.sakana.ai/api-keys'
 CLAUDE_FUGU_INSTALL_DIR="${CLAUDE_FUGU_INSTALL_DIR:-$HOME/.local/bin}"
@@ -43,6 +46,7 @@ Options:
 Environment:
   CLAUDE_FUGU_INSTALL_DIR  Launcher install dir (default: ~/.local/bin).
   CLAUDE_FUGU_ENV_FILE     0600 key store (default: ~/.claude/.fugu-env).
+  CLAUDE_FUGU_STATE_DIR   Update receipt directory (default: next to the key store, .fugu/).
   SAKANA_API_KEY           Non-interactive key source.
 EOF
 }
@@ -151,6 +155,9 @@ install_launcher() {
     return 0
   fi
   mkdir -p "$CLAUDE_FUGU_INSTALL_DIR"
+  if command -v fugu_install_update_helpers >/dev/null 2>&1; then
+    fugu_install_update_helpers "$UPDATE_COMMON" "$CLAUDE_FUGU_INSTALL_DIR" || die "Could not install update helpers."
+  fi
   tmp="$(mktemp "$CLAUDE_FUGU_INSTALL_DIR/.claude-fugu.XXXXXX")"
   if cat "$src" > "$tmp" && chmod 755 "$tmp" 2>/dev/null && mv -f "$tmp" "$dest"; then
     log_ok "Installed claude-fugu launcher to ${dest}."
@@ -162,16 +169,29 @@ install_launcher() {
 }
 
 write_settings() {
-  local dest="$CLAUDE_FUGU_INSTALL_DIR/claude-fugu"
+  local src="$(launcher_source)/claude-fugu"
   if [ "$DRY_RUN" = 1 ]; then
-    log_info "[dry-run] would write the claude-fugu settings layer (claude-fugu --refresh-settings)"
+    log_info "[dry-run] would merge the claude-fugu model settings (claude-fugu --sync-settings)"
     return 0
   fi
-  if CLAUDE_FUGU_ENV_FILE="$CLAUDE_FUGU_ENV_FILE" bash "$dest" --refresh-settings; then
-    log_ok "Settings layer ready (edit it to customize; re-run this installer or claude-fugu --refresh-settings to reset)."
-  else
-    log_warn "Could not write the settings layer; claude-fugu will create it on first run."
-  fi
+  CLAUDE_FUGU_ENV_FILE="$CLAUDE_FUGU_ENV_FILE" bash "$src" --sync-settings \
+    || die "Could not merge model settings; launcher was not replaced."
+  log_ok "Model settings ready; customizations preserved."
+}
+
+record_install() {
+  local state_dir repo ref branch tmp
+  state_dir="${CLAUDE_FUGU_STATE_DIR:-$(dirname "$CLAUDE_FUGU_ENV_FILE")/.fugu}"
+  repo="${CLAUDE_FUGU_UPDATE_REPO_DIR:-$(cd "$(launcher_source)/.." && pwd)}"
+  ref="${CLAUDE_FUGU_UPDATE_REF:-$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)}"
+  branch="${FUGU_BRANCH:-$(git -C "$repo" symbolic-ref --short -q HEAD 2>/dev/null || true)}"
+  branch="${branch:-main}"
+  [ "$DRY_RUN" != 1 ] || { log_info "[dry-run] would record Claude update state in $state_dir"; return 0; }
+  mkdir -p "$state_dir"
+  chmod 700 "$state_dir"
+  tmp="$(mktemp "$state_dir/state.XXXXXX")"
+  printf 'repo_dir=%s\nbranch=%s\ninstall_ref=%s\n' "$repo" "$branch" "$ref" > "$tmp"
+  mv -f "$tmp" "$state_dir/state"
 }
 
 remove_launcher() {
@@ -195,8 +215,9 @@ main() {
     setkey) RECONFIGURE=1; setup_key; exit 0 ;;
   esac
   setup_key
-  install_launcher
   write_settings
+  install_launcher
+  record_install
   if command -v claude >/dev/null 2>&1; then
     log_ok "Claude Code found. Run: claude-fugu"
   else
